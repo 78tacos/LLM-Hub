@@ -19,9 +19,9 @@ import org.apache.commons.csv.CSVParser
 import java.io.StringReader
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipEntry
-import com.itextpdf.kernel.pdf.PdfDocument
-import com.itextpdf.kernel.pdf.PdfReader
-import com.itextpdf.kernel.pdf.canvas.parser.PdfTextExtractor
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
 
 /**
  * Utility class for handling various file types in chat attachments
@@ -472,39 +472,40 @@ object FileUtils {
     }
     
     /**
-     * Extract text content from PDF files using iText7
+     * Extract text content from PDF files using Apache-2.0 PDFBox-Android.
      */
-    private suspend fun extractPdfTextContent(context: Context, uri: Uri): String? = 
+    private suspend fun extractPdfTextContent(context: Context, uri: Uri): String? =
         withContext(Dispatchers.IO) {
             try {
+                PDFBoxResourceLoader.init(context.applicationContext)
                 context.contentResolver.openInputStream(uri)?.use { inputStream ->
-                    val pdfReader = PdfReader(inputStream)
-                    val pdfDocument = PdfDocument(pdfReader)
-                    
-                    val text = StringBuilder()
-                    val numberOfPages = pdfDocument.numberOfPages
-                    
-                    // Extract text from all pages (limit to first 20 pages to avoid overwhelming)
-                    val pagesToProcess = minOf(numberOfPages, 20)
-                    
-                    for (page in 1..pagesToProcess) {
-                        val pageText = PdfTextExtractor.getTextFromPage(pdfDocument.getPage(page))
-                        if (pageText.isNotBlank()) {
-                            text.append("## Page $page\n")
-                            text.append(pageText.trim())
-                            text.append("\n\n")
+                    PDDocument.load(inputStream).use { pdfDocument ->
+                        val text = StringBuilder()
+                        val numberOfPages = pdfDocument.numberOfPages
+
+                        // Extract text from all pages (limit to first 20 pages to avoid overwhelming)
+                        val pagesToProcess = minOf(numberOfPages, 20)
+                        val stripper = PDFTextStripper()
+
+                        for (page in 1..pagesToProcess) {
+                            stripper.startPage = page
+                            stripper.endPage = page
+                            val pageText = stripper.getText(pdfDocument)
+                            if (pageText.isNotBlank()) {
+                                text.append("## Page $page\n")
+                                text.append(pageText.trim())
+                                text.append("\n\n")
+                            }
                         }
-                    }
-                    
-                    pdfDocument.close()
-                    
-                    val result = text.toString().trim()
-                    
-                    if (result.isNotBlank()) {
-                        result
-                    } else {
-                        val fileName = getFileName(context, uri) ?: "document.pdf"
-                        "[PDF Document: $fileName - No readable text content found]"
+
+                        val result = text.toString().trim()
+
+                        if (result.isNotBlank()) {
+                            result
+                        } else {
+                            val fileName = getFileName(context, uri) ?: "document.pdf"
+                            "[PDF Document: $fileName - No readable text content found]"
+                        }
                     }
                 }
             } catch (e: Exception) {

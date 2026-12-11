@@ -9,7 +9,14 @@ import java.nio.file.Files
 val localProperties = Properties()
 val localPropertiesFile = rootProject.file("local.properties")
 if (localPropertiesFile.exists()) {
-    localProperties.load(FileInputStream(localPropertiesFile))
+    FileInputStream(localPropertiesFile).use { localProperties.load(it) }
+}
+
+fun resolveSetting(key: String, default: String = ""): String {
+    return (project.findProperty(key)?.toString()
+        ?: System.getenv(key)
+        ?: localProperties.getProperty(key)
+        ?: default).trim()
 }
 
 plugins {
@@ -25,14 +32,19 @@ android {
     ndkVersion = "29.0.13113456"
 
     defaultConfig {
-        applicationId = "com.llmhub.llmhub"
+        val customAppId = resolveSetting("APPLICATION_ID")
+        applicationId = customAppId.ifEmpty { "com.llmhub.llmhub" }
+        val customAppIdSuffix = resolveSetting("APPLICATION_ID_SUFFIX")
+        if (customAppIdSuffix.isNotEmpty()) {
+            applicationIdSuffix = customAppIdSuffix
+        }
         minSdk = 27
         targetSdk = 37
         versionCode = 206
         versionName = "4.8.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        val debugPremium: Boolean = localProperties.getProperty("DEBUG_PREMIUM", "false").toBoolean()
+        val debugPremium: Boolean = resolveSetting("DEBUG_PREMIUM", "false").toBoolean()
         buildConfigField("Boolean", "DEBUG_PREMIUM", "$debugPremium")
 
 
@@ -62,6 +74,32 @@ android {
         localeFilters += listOf("en", "es", "pt", "de", "fr", "ru", "it", "tr", "pl", "ar", "ja", "id", "in", "ko", "fa", "he", "iw", "hi", "uk", "zh", "nl", "da", "th", "vi", "b+zh+Hant", "cs", "hu", "ro", "ms", "b+fil", "sv", "kk", "el", "nb", "bg", "ka", "fi", "ur", "sk", "pt-rPT")
     }
 
+    val releaseKeystorePath = resolveSetting("ANDROID_KEYSTORE_PATH")
+    val releaseKeystorePassword = resolveSetting("ANDROID_KEYSTORE_PASSWORD")
+    val releaseKeyAlias = resolveSetting("ANDROID_KEY_ALIAS")
+    val releaseKeyPassword = resolveSetting("ANDROID_KEY_PASSWORD")
+    val hasReleaseSigning = releaseKeystorePath.isNotEmpty() &&
+        file(releaseKeystorePath).isFile &&
+        releaseKeystorePassword.isNotEmpty() &&
+        releaseKeyAlias.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty()
+    val requireReleaseSigning = resolveSetting("REQUIRE_RELEASE_SIGNING", "false").toBoolean()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+                enableV4Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             // Enable R8 code shrinking and obfuscation to meet Google Play's 25% threshold
@@ -75,7 +113,18 @@ android {
             ndk {
                 debugSymbolLevel = "NONE"
             }
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = when {
+                hasReleaseSigning -> signingConfigs.getByName("release")
+                requireReleaseSigning -> throw GradleException(
+                    "REQUIRE_RELEASE_SIGNING=true but release keystore settings " +
+                        "(ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) " +
+                        "are missing or invalid."
+                )
+                else -> {
+                    logger.warn("No release keystore configured; falling back to debug signingConfig for local release build.")
+                    signingConfigs.getByName("debug")
+                }
+            }
         }
     }
     externalNativeBuild {
@@ -104,21 +153,16 @@ android {
             assets.srcDir(layout.buildDirectory.dir("generated/qnnlibs_litert_assets").get().asFile)
         }
     }
-    composeOptions {
-        kotlinCompilerExtensionVersion = "1.5.0"
-    }
     packaging {
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
-            // Exclude common duplicate license and metadata files from dependencies (e.g., Flexmark)
-            excludes += "META-INF/LICENSE-LGPL-3.txt"
-            excludes += "META-INF/LICENSE-LGPL-3.0.txt"
-            excludes += "META-INF/LICENSE*"
-            excludes += "META-INF/DEPENDENCIES"
-            excludes += "META-INF/DEPENDENCIES.txt"
-            excludes += "META-INF/NOTICE"
-            excludes += "META-INF/NOTICE.txt"
-            excludes += "META-INF/LICENSE.txt"
+            // Preserve third-party license/notice attribution files while avoiding duplicate-entry build errors.
+            pickFirsts += listOf(
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/DEPENDENCIES*",
+            )
             // Avoid duplicate Kotlin module descriptors
             excludes += "META-INF/*.kotlin_module"
             // Exclude duplicate protobuf .proto files
@@ -191,98 +235,6 @@ android {
 
 }
 
-// Patch 4KB-aligned .so files from dependencies to 16KB page alignment.
-// Android enforces 16KB alignment on API 35+ devices. We patch the PT_LOAD p_align field in
-// the ELF program headers directly — this is safe because p_align is advisory metadata only;
-// the actual file/memory layout is unchanged. patchelf does the same thing.
-//
-// Strategy: hook AFTER each merge task so we patch the exact files Gradle will package into the APK.
-// We also patch the gradle transforms cache so incremental builds stay patched.
-
-val elfPatchScript = """
-import struct, os, sys
-
-def patch_elf_pt_load_alignment(path, target_align=0x4000):
-    with open(path, 'rb') as f:
-        data = bytearray(f.read())
-    if data[:4] != b'\x7fELF':
-        return 0
-    ei_class = data[4]
-    if ei_class != 2:  # Not ELF64
-        return 0
-    e_phoff = struct.unpack_from('<Q', data, 32)[0]
-    e_phentsize = struct.unpack_from('<H', data, 54)[0]
-    e_phnum = struct.unpack_from('<H', data, 56)[0]
-    patched = 0
-    for i in range(e_phnum):
-        off = e_phoff + i * e_phentsize
-        p_type = struct.unpack_from('<I', data, off)[0]
-        if p_type == 1:  # PT_LOAD
-            p_align = struct.unpack_from('<Q', data, off + 48)[0]
-            if 0 < p_align < target_align:
-                struct.pack_into('<Q', data, off + 48, target_align)
-                patched += 1
-    if patched > 0:
-        with open(path, 'wb') as f:
-            f.write(data)
-    return patched
-
-total = 0
-for search_dir in sys.argv[1:]:
-    if not os.path.exists(search_dir):
-        continue
-    for root, dirs, files in os.walk(search_dir):
-        for name in files:
-            if name.endswith('.so'):
-                path = os.path.join(root, name)
-                n = patch_elf_pt_load_alignment(path)
-                if n > 0:
-                    print(f'Patched {n} PT_LOAD segment(s): {name}')
-                    total += n
-print(f'Total: {total} segment(s) patched for 16KB alignment')
-""".trimIndent()
-
-fun runElfPatch(scriptFile: File, vararg dirs: String, logger: org.gradle.api.logging.Logger) {
-    val args = mutableListOf("python3", scriptFile.absolutePath) + dirs.toList()
-    val process = ProcessBuilder(args)
-        .redirectErrorStream(true)
-        .start()
-    val output = process.inputStream.bufferedReader().readText()
-    val exitCode = process.waitFor()
-    if (output.isNotBlank()) logger.lifecycle(output)
-    logger.lifecycle("ELF alignment patch complete (exit=$exitCode)")
-}
-
-// After each merge task that assembles native libs, patch the output dir in-place
-tasks.configureEach {
-    if (name.startsWith("merge") && (name.endsWith("JniLibFolders") || name.endsWith("NativeLibs") || name.endsWith("NativeLibs"))) {
-        doLast {
-            val scriptFile = File(layout.buildDirectory.get().asFile, "patch_elf_align.py")
-            scriptFile.parentFile.mkdirs()
-            scriptFile.writeText(elfPatchScript)
-
-            // Patch the merged intermediates output dirs (where the APK packager reads from)
-            val buildDir = layout.buildDirectory.get().asFile.absolutePath
-            val intermediatesDirs = listOf(
-                "$buildDir/intermediates/merged_native_libs",
-                "$buildDir/intermediates/jniLibs",
-                "$buildDir/intermediates/library_jni",
-                "$buildDir/intermediates/stripped_native_libs"
-            )
-            // Also patch gradle transforms cache to keep it warm across incremental builds
-            val gradleHome = System.getProperty("user.home")
-            val transformsDirs = File("$gradleHome/.gradle/caches").walkTopDown()
-                .maxDepth(2)
-                .filter { it.isDirectory && it.name == "transforms" }
-                .map { it.absolutePath }
-                .toList()
-
-            val allDirs = (intermediatesDirs + transformsDirs).toTypedArray()
-            runElfPatch(scriptFile, *allDirs, logger = logger)
-        }
-    }
-}
-
 // The Image Generator requires full protobuf-java, not the lite version
 configurations.all {
     resolutionStrategy {
@@ -352,10 +304,8 @@ dependencies {
     // Document and text file parsing
     implementation("org.apache.commons:commons-csv:1.14.1")
     
-    // PDF text extraction (iText 7 Community). Only the kernel's text extractor is used; font-asian
-    // keeps the predefined CJK CMaps so Chinese, Japanese and Korean PDFs still extract.
-    implementation("com.itextpdf:kernel:7.2.5")
-    implementation("com.itextpdf:font-asian:7.2.5")
+    // PDF text extraction (Apache-2.0 PDFBox-Android, replacing AGPLv3 iText 7).
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
     
     // Ktor for networking (3.x)
     implementation("io.ktor:ktor-client-android:3.6.2")
@@ -597,6 +547,8 @@ fun compressInstallTimeAssetPacks(bundle: File) {
             val field = (key ushr 3).toInt(); val wire = (key and 7).toInt()
             when (wire) {
                 0 -> { i = readVarint(data, afterKey).second; out.write(data, start, i - start) }
+                1 -> { i = afterKey + 8; out.write(data, start, i - start) }
+                5 -> { i = afterKey + 4; out.write(data, start, i - start) }
                 2 -> {
                     val (length, bodyStart) = readVarint(data, afterKey)
                     var body = data.copyOfRange(bodyStart, bodyStart + length.toInt())
@@ -607,7 +559,13 @@ fun compressInstallTimeAssetPacks(bundle: File) {
                         val kept = ByteArrayOutputStream(); var j = 0
                         while (j < body.size) {
                             val s = j; val (k, a) = readVarint(body, j)
-                            j = if ((k and 7) == 0L) readVarint(body, a).second else readVarint(body, a).let { (l, b) -> b + l.toInt() }
+                            j = when ((k and 7).toInt()) {
+                                0 -> readVarint(body, a).second
+                                1 -> a + 8
+                                2 -> readVarint(body, a).let { (l, b) -> b + l.toInt() }
+                                5 -> a + 4
+                                else -> throw GradleException("BundleConfig.pb compression: unexpected wire type ${k and 7}")
+                            }
                             if ((k ushr 3) != 2L) kept.write(body, s, j - s)
                         }
                         body = kept.toByteArray() + byteArrayOf(0x10, 0x02)
