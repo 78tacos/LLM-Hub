@@ -1,5 +1,8 @@
 package com.llmhub.llmhub.screens
 
+import android.widget.Toast
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
@@ -12,20 +15,48 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.llmhub.llmhub.BuildConfig
+import com.llmhub.llmhub.LlmHubApplication
 import com.llmhub.llmhub.R
+
+internal class TapUnlockCounter(
+    private val requiredTaps: Int = 7,
+    private val maxGapMs: Long = 2_000L
+) {
+    private var taps = 0
+    private var lastTapMs = 0L
+
+    /** Records a tap at [nowMs] and returns true when [requiredTaps] consecutive rapid taps complete. */
+    fun recordTap(nowMs: Long): Boolean {
+        if (taps > 0 && nowMs - lastTapMs > maxGapMs) {
+            taps = 0
+        }
+        lastTapMs = nowMs
+        taps++
+        if (taps >= requiredTaps) {
+            taps = 0
+            return true
+        }
+        return false
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AboutScreen(
     onNavigateBack: () -> Unit
 ) {
+    val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
+    val tapCounter = remember { TapUnlockCounter() }
+    val interactionSource = remember { MutableInteractionSource() }
     
     Scaffold(
         topBar = {
@@ -54,9 +85,24 @@ fun AboutScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             item {
-                // App title
+                // App title & version (7 rapid taps toggle local premium unlock)
                 Column(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = null
+                        ) {
+                            if (tapCounter.recordTap(android.os.SystemClock.elapsedRealtime())) {
+                                val app = context.applicationContext as? LlmHubApplication
+                                val unlocked = app?.billingManager?.toggleLocalPremiumOverride() ?: return@clickable
+                                Toast.makeText(
+                                    context,
+                                    if (unlocked) "Premium unlocked" else "Premium lock restored",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
@@ -64,6 +110,11 @@ fun AboutScreen(
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }

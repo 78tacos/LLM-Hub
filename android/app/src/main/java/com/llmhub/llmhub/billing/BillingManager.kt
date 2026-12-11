@@ -215,6 +215,14 @@ class BillingManager(private val context: Context) {
         prefs.setIsPremium(premium)
     }
 
+    /** Toggles the local persisted premium unlock state (used by the hidden About-screen 7-tap toggle). */
+    fun toggleLocalPremiumOverride(): Boolean {
+        val next = !_isPremium.value
+        _isPremium.value = next
+        scope.launch { prefs.setIsPremium(next) }
+        return next
+    }
+
     fun destroy() {
         scope.cancel()
         billingClient.endConnection()
