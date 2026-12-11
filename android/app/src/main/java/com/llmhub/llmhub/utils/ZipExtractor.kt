@@ -55,6 +55,13 @@ object ZipExtractor {
             
             Log.d(TAG, "ZIP contains $totalEntries entries")
             
+            val targetCanonical = targetDir.canonicalPath
+            val targetPrefix = if (targetCanonical.endsWith(File.separator)) {
+                targetCanonical
+            } else {
+                targetCanonical + File.separator
+            }
+
             // Second pass: extract files
             var extractedEntries = 0
             ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
@@ -64,8 +71,8 @@ object ZipExtractor {
                     val entryName = entry.name
                     val outputFile = File(targetDir, entryName)
                     
-                    // Security check: prevent path traversal attacks
-                    if (!outputFile.canonicalPath.startsWith(targetDir.canonicalPath)) {
+                    // Security check: prevent path traversal attacks (including sibling-prefix bypasses)
+                    if (!isSafeEntryPath(targetCanonical, targetPrefix, outputFile)) {
                         Log.w(TAG, "Skipping potentially malicious entry: $entryName")
                         zis.closeEntry()
                         entry = zis.nextEntry
@@ -114,5 +121,23 @@ object ZipExtractor {
             false
         }
     }
-    
+
+    internal fun isSafeEntryPath(targetDir: File, entryName: String): Boolean {
+        val targetCanonical = targetDir.canonicalPath
+        val targetPrefix = if (targetCanonical.endsWith(File.separator)) {
+            targetCanonical
+        } else {
+            targetCanonical + File.separator
+        }
+        return isSafeEntryPath(targetCanonical, targetPrefix, File(targetDir, entryName))
+    }
+
+    private fun isSafeEntryPath(
+        targetCanonical: String,
+        targetPrefix: String,
+        outputFile: File
+    ): Boolean {
+        val outputCanonical = outputFile.canonicalPath
+        return outputCanonical == targetCanonical || outputCanonical.startsWith(targetPrefix)
+    }
 }

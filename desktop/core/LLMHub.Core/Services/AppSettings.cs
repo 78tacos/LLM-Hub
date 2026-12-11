@@ -71,6 +71,8 @@ public sealed class AppSettings
         try
         {
             File.WriteAllText(AppPaths.SettingsFile, JsonSerializer.Serialize(Current, Options));
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(AppPaths.SettingsFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
         catch (Exception e)
         {

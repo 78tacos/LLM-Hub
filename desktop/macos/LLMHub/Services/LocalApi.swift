@@ -87,8 +87,23 @@ final class LocalApiServer {
         start()
     }
 
+    private static let networkQueue = DispatchQueue(label: "com.llmhub.localapi", qos: .userInitiated)
+
+    private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let lhs = Array(a.utf8)
+        let rhs = Array(b.utf8)
+        guard lhs.count == rhs.count, !lhs.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<lhs.count { diff |= lhs[i] ^ rhs[i] }
+        return diff == 0
+    }
+
     private func start() {
         error = ""
+        guard (1...65535).contains(self.port) else {
+            self.error = L.f("ApiStartFailed", "Invalid port \(self.port)")
+            return
+        }
         do {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
@@ -116,7 +131,7 @@ final class LocalApiServer {
                     }
                 }
             }
-            listener.start(queue: .main)
+            listener.start(queue: Self.networkQueue)
             self.listener = listener
             Log.info(isBridge ? "Agent bridge on port \(self.port)" : "Local API on port \(self.port) (LAN=\(AppSettings.current.apiAllowLan))")
         } catch {
@@ -128,12 +143,12 @@ final class LocalApiServer {
     // MARK: HTTP
 
     private func accept(_ connection: NWConnection) {
-        connection.start(queue: .main)
-        Task { @MainActor in
+        connection.start(queue: Self.networkQueue)
+        Task.detached { [weak self] in
             defer { connection.cancel() }
             guard let request = await HttpRequest.read(from: connection) else { return }
             let out = HttpResponder(connection: connection)
-            await self.route(request, out)
+            await self?.route(request, out)
         }
     }
 
@@ -141,7 +156,7 @@ final class LocalApiServer {
         if req.path.hasPrefix("/v1") || req.path.hasPrefix("/mcp"), isBridge || AppSettings.current.apiRequireKey {
             let header = req.headers["authorization"] ?? ""
             let sent = header.lowercased().hasPrefix("bearer ") ? String(header.dropFirst(7)).trimmingCharacters(in: .whitespaces) : req.headers["x-api-key"] ?? ""
-            guard !key.isEmpty, Data(sent.utf8) == Data(key.utf8) else {
+            guard Self.constantTimeEquals(sent, key) else {
                 await out.json(401, Self.errorBody("authentication_error", "Missing or wrong API key"))
                 record(req, "", "401")
                 return
@@ -327,7 +342,11 @@ final class LocalApiServer {
 }
 
 /// A parsed HTTP/1.1 request (Content-Length bodies, which is what API clients send).
-struct HttpRequest {
+struct HttpRequest: Sendable {
+    static let maxHeaderBytes = 64 * 1024
+    static let maxBodyBytes = 64 * 1024 * 1024
+    static let readTimeoutSeconds: TimeInterval = 30
+
     let method: String
     let path: String
     /// Query parameters ("session" for the Agent bridge's /mcp).
@@ -335,13 +354,14 @@ struct HttpRequest {
     let headers: [String: String]
     let body: Data
 
-    @MainActor static func read(from connection: NWConnection) async -> HttpRequest? {
+    static func read(from connection: NWConnection) async -> HttpRequest? {
+        let deadline = Date().addingTimeInterval(readTimeoutSeconds)
         var data = Data()
         while true {
-            guard let chunk = await receive(connection) else { return nil }
+            guard let chunk = await receive(connection, deadline: deadline) else { return nil }
             data.append(chunk)
             guard let split = data.range(of: Data("\r\n\r\n".utf8)) else {
-                if data.count > 1 << 20 { return nil }
+                if data.count > maxHeaderBytes { return nil }
                 continue
             }
             let head = String(decoding: data[..<split.lowerBound], as: UTF8.self).components(separatedBy: "\r\n")
@@ -352,15 +372,29 @@ struct HttpRequest {
                 guard let colon = line.firstIndex(of: ":") else { continue }
                 headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             }
-            let length = Int(headers["content-length"] ?? "0") ?? 0
+            if headers["transfer-encoding"]?.lowercased().contains("chunked") == true {
+                return nil
+            }
+            let length: Int
+            if let rawLen = headers["content-length"] {
+                guard let parsed = Int(rawLen), parsed >= 0, parsed <= maxBodyBytes else { return nil }
+                length = parsed
+            } else {
+                length = 0
+            }
             var body = Data(data[split.upperBound...])
+            if body.count > maxBodyBytes { return nil }
             // curl and other clients wait for this before sending large uploads (audio files for /v1/audio/transcriptions).
             if headers["expect"]?.lowercased() == "100-continue", body.count < length {
                 await HttpResponder(connection: connection).write(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
             }
             while body.count < length {
-                guard let more = await receive(connection) else { return nil }
+                guard let more = await receive(connection, deadline: deadline) else { return nil }
                 body.append(more)
+                if body.count > maxBodyBytes { return nil }
+            }
+            if body.count > length {
+                body = Data(body.prefix(length))
             }
             let target = String(parts[1])
             let path = target.split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
@@ -369,18 +403,49 @@ struct HttpRequest {
         }
     }
 
-    private static func receive(_ connection: NWConnection) async -> Data? {
-        await withCheckedContinuation { continuation in
+    private final class ResumeOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        private let continuation: CheckedContinuation<Data?, Never>
+
+        init(_ continuation: CheckedContinuation<Data?, Never>) {
+            self.continuation = continuation
+        }
+
+        func finish(_ value: Data?) {
+            lock.lock()
+            let shouldResume = !resumed
+            resumed = true
+            lock.unlock()
+            if shouldResume {
+                continuation.resume(returning: value)
+            }
+        }
+    }
+
+    private static func receive(_ connection: NWConnection, deadline: Date) async -> Data? {
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0 else { return nil }
+        return await withCheckedContinuation { continuation in
+            let once = ResumeOnce(continuation)
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + remaining)
+            timer.setEventHandler {
+                timer.cancel()
+                connection.cancel()
+                once.finish(nil)
+            }
+            timer.resume()
             connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, complete, error in
-                continuation.resume(returning: (data?.isEmpty == false) ? data : (complete || error != nil ? nil : Data()))
+                timer.cancel()
+                once.finish((data?.isEmpty == false) ? data : (complete || error != nil ? nil : Data()))
             }
         }
     }
 }
 
 /// Writes a response. Streams end when the connection closes (Connection: close), so no chunked encoding is needed.
-@MainActor
-struct HttpResponder {
+struct HttpResponder: @unchecked Sendable {
     let connection: NWConnection
 
     func head(_ status: Int, contentType: String) async {

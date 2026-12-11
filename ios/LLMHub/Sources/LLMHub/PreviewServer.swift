@@ -15,7 +15,8 @@ public actor LocalHTMLPreviewServer {
 
     public func stop() {
         if serverFD >= 0 {
-            log.debug("[PreviewServer] stop() closing fd=\(self.serverFD)")
+            log.debug("[PreviewServer] stop() shutting down and closing fd=\(self.serverFD)")
+            Darwin.shutdown(serverFD, SHUT_RDWR)
             Darwin.close(serverFD)
             serverFD = -1
         } else {
@@ -36,6 +37,7 @@ public actor LocalHTMLPreviewServer {
 
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
 
         // Bind to 127.0.0.1 on an OS-chosen port
         var addr = sockaddr_in()
@@ -92,6 +94,7 @@ public actor LocalHTMLPreviewServer {
         while true {
             let clientFD = Darwin.accept(fd, nil, nil)
             if clientFD < 0 {
+                if errno == EINTR { continue }
                 log.debug("[PreviewServer] acceptLoop exiting (accept returned \(clientFD), errno=\(errno))")
                 break
             }
@@ -109,6 +112,9 @@ public actor LocalHTMLPreviewServer {
             Darwin.close(clientFD)
         }
 
+        var yes: Int32 = 1
+        setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
         // Read request (we don't need to parse it)
         var buf = [UInt8](repeating: 0, count: 4096)
         let recvd = Darwin.recv(clientFD, &buf, buf.count, 0)
@@ -120,8 +126,19 @@ public actor LocalHTMLPreviewServer {
         response.append(header.data(using: .utf8)!)
         response.append(bodyData)
         response.withUnsafeBytes { ptr in
-            let sent = Darwin.send(clientFD, ptr.baseAddress!, ptr.count, 0)
-            log.debug("[PreviewServer] sent \(sent)/\(ptr.count) bytes to clientFD=\(clientFD)")
+            guard let base = ptr.baseAddress else { return }
+            var totalSent = 0
+            while totalSent < ptr.count {
+                let sent = Darwin.send(clientFD, base.advanced(by: totalSent), ptr.count - totalSent, 0)
+                if sent < 0 {
+                    if errno == EINTR { continue }
+                    log.debug("[PreviewServer] send failed errno=\(errno) after \(totalSent)/\(ptr.count) bytes")
+                    break
+                }
+                if sent == 0 { break }
+                totalSent += sent
+            }
+            log.debug("[PreviewServer] sent \(totalSent)/\(ptr.count) bytes to clientFD=\(clientFD)")
         }
     }
 }

@@ -85,16 +85,16 @@ RULES:
                 }
             } catch (_: Exception) {}
 
-        // 2. Fallback to ip-api.com (fast, free IP geolocation)
+        // 2. Fallback to ipwho.is (HTTPS IP geolocation)
         try {
-            val conn = URL("http://ip-api.com/json").openConnection()
+            val conn = URL("https://ipwho.is/").openConnection()
             conn.connectTimeout = 3000
             conn.readTimeout = 3000
             val json = conn.getInputStream().bufferedReader().use { it.readText() }
             val obj = org.json.JSONObject(json)
-            if (obj.optString("status") == "success") {
-                val lat = obj.optDouble("lat", Double.NaN)
-                val lon = obj.optDouble("lon", Double.NaN)
+            if (obj.optBoolean("success", false)) {
+                val lat = obj.optDouble("latitude", Double.NaN)
+                val lon = obj.optDouble("longitude", Double.NaN)
                 if (!lat.isNaN() && !lon.isNaN()) return@runBlocking Pair(lat, lon)
             }
         } catch (_: Exception) {}

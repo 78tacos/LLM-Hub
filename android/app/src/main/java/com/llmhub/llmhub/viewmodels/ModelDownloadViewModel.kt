@@ -73,17 +73,59 @@ class ModelDownloadViewModel(application: Application) : AndroidViewModel(applic
     private val downloadJobs = mutableMapOf<String, kotlinx.coroutines.Job>()
 
     companion object {
-        private const val PREFS_NAME = "model_prefs"
+        private const val TAG = "ModelDownloadViewModel"
+        private const val LEGACY_PREFS_NAME = "model_prefs"
+        private const val SECURE_PREFS_NAME = "hf_token_secure"
         private const val KEY_CUSTOM_HF_TOKEN = "custom_hf_token"
+
+        private fun openSecurePrefs(context: Context): android.content.SharedPreferences? {
+            val appContext = context.applicationContext
+            fun create(): android.content.SharedPreferences =
+                androidx.security.crypto.EncryptedSharedPreferences.create(
+                    appContext,
+                    SECURE_PREFS_NAME,
+                    androidx.security.crypto.MasterKey.Builder(appContext)
+                        .setKeyScheme(androidx.security.crypto.MasterKey.KeyScheme.AES256_GCM)
+                        .build(),
+                    androidx.security.crypto.EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    androidx.security.crypto.EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                )
+            return try {
+                create()
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "Encrypted HF token prefs unreadable, resetting: ${e.javaClass.simpleName}")
+                appContext.deleteSharedPreferences(SECURE_PREFS_NAME)
+                try {
+                    create()
+                } catch (e: Exception) {
+                    android.util.Log.e(TAG, "Encrypted storage unavailable; HF token won't be persisted", e)
+                    null
+                }
+            }
+        }
 
         /**
          * Returns the Hugging Face token the user entered in Settings, or an empty string.
-         * The app ships no token of its own.
+         * Migrates any legacy plaintext token out of `model_prefs` into encrypted storage.
          */
         fun getCustomToken(context: Context): String {
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val custom = prefs.getString(KEY_CUSTOM_HF_TOKEN, null)?.trim()
-            return custom.orEmpty()
+            val appContext = context.applicationContext
+            val securePrefs = openSecurePrefs(appContext)
+            val stored = securePrefs?.getString(KEY_CUSTOM_HF_TOKEN, null)?.trim()
+            if (!stored.isNullOrEmpty()) return stored
+
+            val legacyPrefs = appContext.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+            val legacy = legacyPrefs.getString(KEY_CUSTOM_HF_TOKEN, null)?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: legacyPrefs.getString("hf_token", null)?.trim()?.takeIf { it.isNotEmpty() }
+            if (legacy != null) {
+                if (securePrefs != null) {
+                    securePrefs.edit().putString(KEY_CUSTOM_HF_TOKEN, legacy).apply()
+                    legacyPrefs.edit().remove(KEY_CUSTOM_HF_TOKEN).remove("hf_token").apply()
+                }
+                return legacy
+            }
+            return ""
         }
 
         /**
@@ -92,15 +134,19 @@ class ModelDownloadViewModel(application: Application) : AndroidViewModel(applic
         fun getEffectiveToken(context: Context): String? = getCustomToken(context).ifEmpty { null }
 
         /**
-         * Saves or clears the user-provided custom token.
+         * Saves or clears the user-provided custom token in encrypted preferences.
          */
         fun setCustomToken(context: Context, token: String?) {
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val appContext = context.applicationContext
+            // Always clear any legacy plaintext copies.
+            appContext.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().remove(KEY_CUSTOM_HF_TOKEN).remove("hf_token").apply()
+            val securePrefs = openSecurePrefs(appContext) ?: return
             val clean = token?.trim()?.takeIf { it.isNotEmpty() }
             if (clean == null) {
-                prefs.edit().remove(KEY_CUSTOM_HF_TOKEN).remove("hf_token").apply()
+                securePrefs.edit().remove(KEY_CUSTOM_HF_TOKEN).apply()
             } else {
-                prefs.edit().putString(KEY_CUSTOM_HF_TOKEN, clean).apply()
+                securePrefs.edit().putString(KEY_CUSTOM_HF_TOKEN, clean).apply()
             }
         }
     }
@@ -159,7 +205,7 @@ class ModelDownloadViewModel(application: Application) : AndroidViewModel(applic
     fun setHuggingFaceToken(token: String?) {
         setCustomToken(context, token)
         val effectiveToken = getEffectiveToken(context)
-        android.util.Log.d("ModelDownloadViewModel", "[setHuggingFaceToken] Custom token updated, effective: ${effectiveToken?.take(8)}...")
+        android.util.Log.d(TAG, "[setHuggingFaceToken] Custom token ${if (effectiveToken != null) "updated" else "cleared"}")
         _hfToken.value = effectiveToken
         
         // Recreate ModelDownloader with new token

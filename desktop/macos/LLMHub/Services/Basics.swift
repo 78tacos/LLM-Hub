@@ -167,7 +167,10 @@ struct AppSettings: Codable {
     static func save() {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? encoder.encode(current).write(to: AppPaths.settings, options: .atomic)
+        if let data = try? encoder.encode(current) {
+            try? data.write(to: AppPaths.settings, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: AppPaths.settings.path)
+        }
     }
 }
 

@@ -339,13 +339,19 @@ public sealed partial class LlamaEngine : ObservableObject
             if (BuildNumber(tag) <= installedBuild)
                 return null; // Nothing newer ships this variant yet.
             var assets = release.GetProperty("assets").EnumerateArray()
-                .Select(a => (Name: a.GetProperty("name").GetString() ?? "", Url: a.GetProperty("browser_download_url").GetString() ?? "", Size: a.GetProperty("size").GetInt64()))
+                .Select(a => (
+                    Name: a.GetProperty("name").GetString() ?? "",
+                    Url: a.GetProperty("browser_download_url").GetString() ?? "",
+                    Size: a.GetProperty("size").GetInt64(),
+                    Sha256: a.TryGetProperty("digest", out var d) && d.ValueKind == JsonValueKind.String
+                        ? ParseSha256Digest(d.GetString())
+                        : null))
                 .ToList();
             var main = assets.FirstOrDefault(a => a.Name == $"llama-{tag}-bin-{variant}.zip" || a.Name == $"llama-{tag}-bin-{variant}.tar.gz");
             if (string.IsNullOrEmpty(main.Url))
                 continue;
 
-            var downloads = new List<(string Name, string Url, long Size)> { main };
+            var downloads = new List<(string Name, string Url, long Size, string? Sha256)> { main };
             if (variant.Contains("cuda"))
             {
                 // The CUDA runtime ships separately: cudart-llama-bin-win-cuda-*.zip, cudart-llama-<tag>-bin-ubuntu-cuda-*.tar.gz.
@@ -370,11 +376,21 @@ public sealed partial class LlamaEngine : ObservableObject
 
     private JsonDocument? _releases;
 
+    private static string? ParseSha256Digest(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        var hex = raw.Trim();
+        if (hex.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            hex = hex[7..];
+        return hex.Length == 64 && hex.All(Uri.IsHexDigit) ? hex.ToLowerInvariant() : null;
+    }
+
     /// <summary>
     /// Unpacks every asset into a staging folder and moves it into place only when all of them arrived, so an interrupted
     /// download (e.g. the CUDA runtime after the engine) never looks like a complete install.
     /// </summary>
-    private async Task DownloadAndExtractAsync(List<(string Name, string Url, long Size)> assets, string target, CancellationToken ct)
+    private async Task DownloadAndExtractAsync(List<(string Name, string Url, long Size, string? Sha256)> assets, string target, CancellationToken ct)
     {
         var staging = target + ".partial";
         if (Directory.Exists(staging))
@@ -402,6 +418,17 @@ public sealed partial class LlamaEngine : ObservableObject
                         SetState(EngineState.Installing, Loc.F("DownloadingEngine", (int)(done * 100 / Math.Max(total, 1))));
                         clock.Restart();
                     }
+                }
+            }
+            if (asset.Sha256 is { } expectedSha256)
+            {
+                string actual;
+                await using (var hashStream = File.OpenRead(zip))
+                    actual = Convert.ToHexStringLower(await System.Security.Cryptography.SHA256.HashDataAsync(hashStream, ct));
+                if (!string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    File.Delete(zip);
+                    throw new InvalidDataException($"SHA-256 mismatch for {asset.Name} (expected {expectedSha256}, got {actual})");
                 }
             }
             await Task.Run(() =>

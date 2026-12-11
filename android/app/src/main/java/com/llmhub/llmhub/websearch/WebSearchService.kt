@@ -61,6 +61,12 @@ class DuckDuckGoSearchService : WebSearchService {
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
+
+    private val readerClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .dns(SafePublicDns)
+        .build()
     
     companion object {
         private const val TAG = "DuckDuckGoSearch"
@@ -70,6 +76,86 @@ class DuckDuckGoSearchService : WebSearchService {
         private const val SEARCH_CONTEXT_CHARS = 2_500
         private const val DEFAULT_READER_CHARS = 8_000
         private const val CACHE_TTL_MS = 10 * 60 * 1000L
+
+        private object SafePublicDns : okhttp3.Dns {
+            override fun lookup(hostname: String): List<java.net.InetAddress> {
+                val addresses = okhttp3.Dns.SYSTEM.lookup(hostname)
+                if (addresses.isEmpty() || addresses.any { !isPublicInetAddress(it) }) {
+                    throw java.net.UnknownHostException("Blocked non-public address for host: $hostname")
+                }
+                return addresses
+            }
+        }
+
+        internal fun isPublicInetAddress(address: java.net.InetAddress): Boolean {
+            if (address.isAnyLocalAddress ||
+                address.isLoopbackAddress ||
+                address.isLinkLocalAddress ||
+                address.isSiteLocalAddress ||
+                address.isMulticastAddress
+            ) {
+                return false
+            }
+            val bytes = address.address
+            if (bytes.size == 4) {
+                val b0 = bytes[0].toInt() and 0xFF
+                val b1 = bytes[1].toInt() and 0xFF
+                // 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10 (CGNAT), 127.0.0.0/8,
+                // 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4+
+                if (b0 == 0 || b0 == 10 || b0 == 127 || b0 >= 224) return false
+                if (b0 == 100 && b1 in 64..127) return false
+                if (b0 == 169 && b1 == 254) return false
+                if (b0 == 172 && b1 in 16..31) return false
+                if (b0 == 192 && b1 == 168) return false
+                return true
+            }
+            if (bytes.size == 16) {
+                val b0 = bytes[0].toInt() and 0xFF
+                // IPv6 ULA fc00::/7
+                if ((b0 and 0xFE) == 0xFC) return false
+                // IPv4-mapped IPv6 ::ffff:0:0/96
+                val isV4Mapped = (0..9).all { bytes[it] == 0.toByte() } &&
+                    bytes[10] == 0xFF.toByte() && bytes[11] == 0xFF.toByte()
+                if (isV4Mapped) {
+                    val v4 = java.net.InetAddress.getByAddress(bytes.copyOfRange(12, 16))
+                    return isPublicInetAddress(v4)
+                }
+            }
+            return true
+        }
+
+        internal fun normalizeReadableUrl(value: String): String? = try {
+            val uri = URI(value.trim())
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "http" && scheme != "https") return null
+            val rawHost = uri.host?.lowercase()?.trimEnd('.') ?: return null
+            if (rawHost.isEmpty()) return null
+            val host = rawHost.removePrefix("[").removeSuffix("]")
+            if (host == "localhost" ||
+                host.endsWith(".localhost") ||
+                host.endsWith(".local") ||
+                host.endsWith(".internal") ||
+                host == "0.0.0.0" ||
+                host == "::1" ||
+                host.startsWith("127.") ||
+                host.startsWith("10.") ||
+                host.startsWith("169.254.") ||
+                host.startsWith("192.168.") ||
+                host.matches(Regex("^0x[0-9a-f]+$")) ||
+                host.matches(Regex("^\\d+$"))
+            ) {
+                return null
+            }
+            // Reject literal private/non-public IPv4/IPv6 addresses without triggering DNS.
+            val looksLikeIp = host.contains(':') || host.matches(Regex("^[0-9.]+$"))
+            if (looksLikeIp) {
+                val parsed = runCatching { java.net.InetAddress.getByName(host) }.getOrNull() ?: return null
+                if (!isPublicInetAddress(parsed)) return null
+            }
+            uri.toString()
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private data class CachedArticle(val article: UrlReaderResult, val savedAt: Long)
@@ -259,10 +345,11 @@ class DuckDuckGoSearchService : WebSearchService {
                 .addHeader("Accept", "text/html,application/xhtml+xml")
                 .build()
 
-            client.newCall(request).execute().use { response ->
+            readerClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful || !response.header("Content-Type").orEmpty().contains("text/html", true)) return null
-                if ((response.body?.contentLength() ?: 0L) > MAX_RESPONSE_BYTES) return null
-                val html = response.body?.string()?.take(MAX_RESPONSE_BYTES.toInt()) ?: return null
+                val body = response.body ?: return null
+                if (body.contentLength() > MAX_RESPONSE_BYTES) return null
+                val html = readBodyBounded(body, MAX_RESPONSE_BYTES) ?: return null
                 val text = extractTextFromHtml(html, DEFAULT_READER_CHARS)
                 if (text.isBlank()) return null
                 val finalUrl = response.request.url.toString()
@@ -282,12 +369,22 @@ class DuckDuckGoSearchService : WebSearchService {
         }
     }
 
-    private fun normalizeReadableUrl(value: String): String? = try {
-        val uri = URI(value.trim())
-        val host = uri.host?.lowercase() ?: return null
-        if (uri.scheme !in setOf("http", "https") || host == "localhost" || host.endsWith(".local") ||
-            host.startsWith("127.") || host == "0.0.0.0" || host == "::1") null else uri.toString()
-    } catch (_: Exception) { null }
+    private fun readBodyBounded(body: okhttp3.ResponseBody, maxBytes: Long): String? {
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var total = 0L
+        body.byteStream().use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read == -1) break
+                total += read
+                if (total > maxBytes) return null
+                out.write(buffer, 0, read)
+            }
+        }
+        val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+        return out.toString(charset.name())
+    }
 
     private fun extractTitle(html: String): String {
         val match = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(html)

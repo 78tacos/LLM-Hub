@@ -108,6 +108,7 @@ public sealed partial class LocalApiServer : ObservableObject
             var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
             builder.WebHost.UseKestrelCore().ConfigureKestrel(k =>
             {
+                k.Limits.MaxRequestBodySize = 64L * 1024 * 1024;
                 if (settings.ApiAllowLan && !_bridge)
                     k.ListenAnyIP(Port);
                 else
@@ -191,7 +192,24 @@ public sealed partial class LocalApiServer : ObservableObject
 
     private async Task Handle(HttpContext ctx, Api api)
     {
-        var body = await JsonNode.ParseAsync(ctx.Request.Body) as JsonObject ?? new JsonObject();
+        JsonObject body;
+        try
+        {
+            if (await JsonNode.ParseAsync(ctx.Request.Body, cancellationToken: ctx.RequestAborted) is not JsonObject parsed)
+            {
+                await WriteError(ctx, 400, "invalid_request_error", "Request body must be a JSON object");
+                Record(ctx, "", 400);
+                return;
+            }
+            body = parsed;
+        }
+        catch (JsonException)
+        {
+            await WriteError(ctx, 400, "invalid_request_error", "Request body must be valid JSON");
+            Record(ctx, "", 400);
+            return;
+        }
+
         var requested = body["model"]?.GetValue<string>() ?? "";
         var model = FindChatModel(requested);
         if (model is null)

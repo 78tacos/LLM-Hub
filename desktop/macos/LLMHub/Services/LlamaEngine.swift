@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -185,11 +186,19 @@ final class LlamaEngine {
 
             let archive = engineRoot.appendingPathComponent("\(tag)-\(variant).tar.gz")
             let target = engineRoot.appendingPathComponent("\(tag)-\(variant)", isDirectory: true)
+            let expectedSha256 = Self.parseSha256Digest(asset["digest"] as? String)
             set(.installing, L.f("DownloadingEngine", "0"))
             let (tmp, response) = try await URLSession.shared.download(from: url)
             try HuggingFaceClient.check(response)
             try? FileManager.default.removeItem(at: archive)
             try FileManager.default.moveItem(at: tmp, to: archive)
+            if let expectedSha256 {
+                let actual = try await Task.detached { try Self.sha256(of: archive) }.value
+                guard actual.caseInsensitiveCompare(expectedSha256) == .orderedSame else {
+                    try? FileManager.default.removeItem(at: archive)
+                    throw NSError(domain: "LLMHub", code: 4, userInfo: [NSLocalizedDescriptionKey: "SHA-256 mismatch for llama.cpp \(tag) (\(variant))"])
+                }
+            }
             try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
             try await Self.run("/usr/bin/tar", ["-xzf", archive.path, "-C", target.path])
             try? FileManager.default.removeItem(at: archive)
@@ -198,6 +207,23 @@ final class LlamaEngine {
             return (target, server)
         }
         return nil
+    }
+
+    private static func parseSha256Digest(_ raw: String?) -> String? {
+        guard var hex = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !hex.isEmpty else { return nil }
+        if hex.lowercased().hasPrefix("sha256:") { hex = String(hex.dropFirst(7)) }
+        guard hex.count == 64, hex.allSatisfy(\.isHexDigit) else { return nil }
+        return hex.lowercased()
+    }
+
+    private static func sha256(of url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 4 * 1024 * 1024), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private static func findServer(in dir: URL) -> URL? {

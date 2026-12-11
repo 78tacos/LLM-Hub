@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Allow cleartext for localhost (native SD backend server) and block it everywhere else.
-         NOTE: No <domain-config> blocks here — their presence causes Android's RootTrustManager
-         to reject the 2-arg checkServerTrusted used by Ktor CIO (WhisperKit internal), breaking
-         all HTTPS connections from WhisperKit. Cleartext is only reachable via localhost anyway. -->
-    <base-config cleartextTrafficPermitted="true">
+    <!-- Block cleartext HTTP globally; permit cleartext only on loopback for local native/agent bridges. -->
+    <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
 </network-security-config>

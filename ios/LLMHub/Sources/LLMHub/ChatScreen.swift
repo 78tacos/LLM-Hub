@@ -185,6 +185,7 @@ actor WebSearchService {
               http.statusCode == 200,
               http.mimeType?.lowercased() == "text/html",
               data.count <= Self.maxResponseBytes,
+              (http.url.map { safeWebURL($0.absoluteString) != nil } ?? true),
               let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
         else { return nil }
 
@@ -200,10 +201,63 @@ actor WebSearchService {
     }
 
     private func safeWebURL(_ value: String) -> URL? {
-        guard let url = URL(string: value), let scheme = url.scheme?.lowercased(),
-              ["http", "https"].contains(scheme), let host = url.host?.lowercased(),
-              host != "localhost", !host.hasSuffix(".local"), !host.hasPrefix("127."), host != "0.0.0.0", host != "::1"
+        guard let url = URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              let rawHost = url.host?.lowercased(), !rawHost.isEmpty
         else { return nil }
+
+        let host = rawHost
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if host.isEmpty ||
+            host == "localhost" ||
+            host.hasSuffix(".localhost") ||
+            host.hasSuffix(".local") ||
+            host.hasSuffix(".internal") ||
+            host == "0.0.0.0" ||
+            host == "::1" ||
+            host.range(of: #"^(0x[0-9a-f]+|\d+)$"#, options: .regularExpression) != nil
+        {
+            return nil
+        }
+
+        // Check literal IPv4 addresses (including RFC 1918, loopback, CGNAT, link-local, multicast).
+        var ipv4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &ipv4) }) == 1 {
+            let addr = UInt32(bigEndian: ipv4.s_addr)
+            let b0 = (addr >> 24) & 0xFF
+            let b1 = (addr >> 16) & 0xFF
+            if b0 == 0 || b0 == 10 || b0 == 127 || b0 >= 224 { return nil }
+            if b0 == 100 && (64...127).contains(b1) { return nil }
+            if b0 == 169 && b1 == 254 { return nil }
+            if b0 == 172 && (16...31).contains(b1) { return nil }
+            if b0 == 192 && b1 == 168 { return nil }
+            return url
+        }
+
+        // Check literal IPv6 addresses (loopback, unspecified, link-local, ULA, multicast, IPv4-mapped).
+        var ipv6 = in6_addr()
+        if host.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 {
+            let bytes = withUnsafeBytes(of: &ipv6) { Array($0) }
+            let allZero = bytes.allSatisfy { $0 == 0 }
+            let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+            let isMulticast = bytes[0] == 0xFF
+            let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
+            let isUla = (bytes[0] & 0xFE) == 0xFC
+            if allZero || isLoopback || isMulticast || isLinkLocal || isUla { return nil }
+            let isV4Mapped = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF
+            if isV4Mapped {
+                let b0 = bytes[12], b1 = bytes[13]
+                if b0 == 0 || b0 == 10 || b0 == 127 || b0 >= 224 { return nil }
+                if b0 == 100 && (64...127).contains(b1) { return nil }
+                if b0 == 169 && b1 == 254 { return nil }
+                if b0 == 172 && (16...31).contains(b1) { return nil }
+                if b0 == 192 && b1 == 168 { return nil }
+            }
+            return url
+        }
+
         return url
     }
 

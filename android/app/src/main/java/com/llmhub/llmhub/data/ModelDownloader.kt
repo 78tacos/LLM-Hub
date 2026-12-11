@@ -192,17 +192,38 @@ class ModelDownloader(
      * Always attempts unauthenticated download first. If authentication is required (HTTP 401/403,
      * indicating a gated repository or license requirement), it retries using the Hugging Face token.
      */
+    private data class ConnectedDownload(
+        val connection: HttpURLConnection,
+        val expectedSha256: String?
+    )
+
+    private fun extractSha256FromEtag(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = raw.trim().removePrefix("W/").trim().trim('"').lowercase()
+        return cleaned.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+    }
+
     private fun openConnectionWithAuthRedirects(
         initialUrl: String,
         rangeStart: Long? = null,
         useToken: Boolean = false
-    ): HttpURLConnection {
+    ): HttpURLConnection = openDownloadWithAuthRedirects(initialUrl, rangeStart, useToken).connection
+
+    private fun openDownloadWithAuthRedirects(
+        initialUrl: String,
+        rangeStart: Long? = null,
+        useToken: Boolean = false
+    ): ConnectedDownload {
         var currentUrl = initialUrl
         var redirectCount = 0
         val maxRedirects = 10
+        var expectedSha256: String? = null
 
         while (redirectCount < maxRedirects) {
             val url = URL(currentUrl)
+            val host = url.host ?: ""
+            val isHuggingFaceDomain = host == "huggingface.co" || host.endsWith(".huggingface.co") ||
+                                      host == "hf.co" || host.endsWith(".hf.co")
             val connection = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 15_000
@@ -213,10 +234,6 @@ class ModelDownloader(
                 // Only send HuggingFace token to huggingface.co or hf.co domains.
                 // Sending it to a redirected domain (like an AWS S3 pre-signed URL) will cause
                 // the S3 strictly-enforced signature verification to fail with a 403 Forbidden.
-                val host = url.host ?: ""
-                val isHuggingFaceDomain = host == "huggingface.co" || host.endsWith(".huggingface.co") ||
-                                          host == "hf.co" || host.endsWith(".hf.co")
-
                 val activeToken = getActiveToken()
                 if (useToken && isHuggingFaceDomain && !activeToken.isNullOrBlank()) {
                     setRequestProperty("Authorization", "Bearer $activeToken")
@@ -229,10 +246,15 @@ class ModelDownloader(
             val responseCode = connection.responseCode
             Log.d(TAG, "Connection attempt $redirectCount (useToken=$useToken): HTTP $responseCode from $currentUrl")
 
+            if (isHuggingFaceDomain && expectedSha256 == null) {
+                expectedSha256 = extractSha256FromEtag(connection.getHeaderField("X-Linked-Etag"))
+                    ?: extractSha256FromEtag(connection.getHeaderField("ETag"))
+            }
+
             when {
                 responseCode in 200..299 || responseCode == 206 -> {
-                    // Success - return connection
-                    return connection
+                    // Success - return connection with any HF SHA-256 digest captured along the chain
+                    return ConnectedDownload(connection, expectedSha256)
                 }
                 responseCode in 301..308 -> {
                     // Redirect - close this connection and follow it
@@ -250,7 +272,7 @@ class ModelDownloader(
                 responseCode == 416 -> {
                     // Range not satisfiable means we already have the whole file.
                     // Let the caller handle this response code.
-                    return connection
+                    return ConnectedDownload(connection, expectedSha256)
                 }
                 else -> {
                     // Error
@@ -262,7 +284,7 @@ class ModelDownloader(
                     if (!useToken && !activeToken.isNullOrBlank() && (responseCode == 401 || responseCode == 403)) {
                         Log.i(TAG, "HTTP $responseCode without token. Repository appears gated — retrying with token...")
                         try {
-                            return openConnectionWithAuthRedirects(initialUrl, rangeStart, useToken = true)
+                            return openDownloadWithAuthRedirects(initialUrl, rangeStart, useToken = true)
                         } catch (retryEx: Exception) {
                             Log.w(TAG, "Authenticated retry with token failed: ${retryEx.message}")
                             // Fall through to report original/diagnostic error
@@ -384,7 +406,9 @@ class ModelDownloader(
         emit(DownloadStatus(downloadedBytes, if (inferredTotalBytes > 0) inferredTotalBytes else 0L, 0))
         Log.d(TAG, "Start downloading ${model.name} from byte $downloadedBytes")
 
-        val connection = openConnectionWithAuthRedirects(model.url, if (downloadedBytes > 0) downloadedBytes else null)
+        val connected = openDownloadWithAuthRedirects(model.url, if (downloadedBytes > 0) downloadedBytes else null)
+        val connection = connected.connection
+        val expectedSha256 = connected.expectedSha256
 
         val responseCode = connection.responseCode
 
@@ -392,7 +416,7 @@ class ModelDownloader(
         if (responseCode == 416) {
             connection.disconnect()
             Log.i(TAG, "HTTP 416: File already complete at $downloadedBytes bytes")
-            if (partFile.exists()) finishPartialDownload(partFile, modelFile)
+            if (partFile.exists()) finishPartialDownload(partFile, modelFile, expectedSha256)
             emit(DownloadStatus(downloadedBytes, downloadedBytes, 0))
             return@flow
         }
@@ -481,7 +505,7 @@ class ModelDownloader(
             if (totalFromServer && downloadedBytes < inferredTotalBytes) {
                 throw java.io.IOException("Download of ${model.name} ended at $downloadedBytes of $inferredTotalBytes bytes")
             }
-            finishPartialDownload(partFile, modelFile)
+            finishPartialDownload(partFile, modelFile, expectedSha256)
             val finalTotalBytes = if (inferredTotalBytes > 0) maxOf(inferredTotalBytes, downloadedBytes) else downloadedBytes
             emit(DownloadStatus(downloadedBytes, finalTotalBytes, 0))
             Log.d(TAG, "Download complete: ${downloadedBytes}/${finalTotalBytes} bytes, saved as ${modelFile.name}")
@@ -495,10 +519,32 @@ class ModelDownloader(
         Log.i(TAG, "Finished downloading ${model.name}. Total bytes written: $downloadedBytes")
     }.flowOn(Dispatchers.IO)
 
-    /** A finished download takes its model's file name. */
-    private fun finishPartialDownload(partFile: File, modelFile: File) {
+    /** A finished download takes its model's file name after verifying SHA-256 when provided. */
+    private fun finishPartialDownload(partFile: File, modelFile: File, expectedSha256: String? = null) {
+        if (!expectedSha256.isNullOrBlank()) {
+            val actual = computeFileSha256(partFile)
+            if (!actual.equals(expectedSha256, ignoreCase = true)) {
+                partFile.delete()
+                throw java.io.IOException(
+                    "Checksum mismatch for ${modelFile.name} (expected $expectedSha256, got $actual)"
+                )
+            }
+        }
         if (modelFile.exists()) modelFile.delete()
         if (!partFile.renameTo(modelFile)) throw java.io.IOException("Could not save ${modelFile.name}")
+    }
+
+    private fun computeFileSha256(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(1024 * 1024)
+        file.inputStream().use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read == -1) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     fun downloadVoiceFile(model: LLMModel, voiceKey: String): Flow<DownloadStatus> = flow {

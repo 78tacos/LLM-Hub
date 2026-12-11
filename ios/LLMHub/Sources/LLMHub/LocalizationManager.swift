@@ -4,6 +4,7 @@ import AVFoundation
 import NaturalLanguage
 import os
 import QuartzCore
+import Security
 
 private final class LocalizationBundleProbe {}
 
@@ -146,7 +147,10 @@ final class AppSettings: ObservableObject {
         didSet { UserDefaults.standard.set(memoryEnabled, forKey: "memory_enabled") }
     }
     @Published var customHfToken: String {
-        didSet { UserDefaults.standard.set(customHfToken, forKey: "custom_hf_token") }
+        didSet {
+            HFTokenKeychain.write(customHfToken.trimmingCharacters(in: .whitespacesAndNewlines))
+            UserDefaults.standard.removeObject(forKey: "custom_hf_token")
+        }
     }
 
     /// The Hugging Face token the user entered in Settings, or nil. The app ships no token of its own.
@@ -169,7 +173,50 @@ final class AppSettings: ObservableObject {
         autoReadoutEnabled = UserDefaults.standard.bool(forKey: "auto_readout_enabled")
         selectedEmbeddingModelId = UserDefaults.standard.string(forKey: "selected_embedding_model_id")
         memoryEnabled = UserDefaults.standard.bool(forKey: "memory_enabled")
-        customHfToken = UserDefaults.standard.string(forKey: "custom_hf_token") ?? ""
+        let storedKeychain = HFTokenKeychain.read()
+        if !storedKeychain.isEmpty {
+            customHfToken = storedKeychain
+            UserDefaults.standard.removeObject(forKey: "custom_hf_token")
+        } else if let legacy = UserDefaults.standard.string(forKey: "custom_hf_token")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !legacy.isEmpty {
+            HFTokenKeychain.write(legacy)
+            UserDefaults.standard.removeObject(forKey: "custom_hf_token")
+            customHfToken = legacy
+        } else {
+            customHfToken = ""
+        }
+    }
+
+    private enum HFTokenKeychain {
+        private static let service = "com.llmhub.llmhub.huggingface"
+        private static let account = "access-token"
+
+        static func read() -> String {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecReturnData as String: true,
+            ]
+            var result: CFTypeRef?
+            guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+                  let data = result as? Data else { return "" }
+            return String(data: data, encoding: .utf8) ?? ""
+        }
+
+        static func write(_ value: String) {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+            ]
+            SecItemDelete(query as CFDictionary)
+            guard !value.isEmpty else { return }
+            var item = query
+            item[kSecValueData as String] = Data(value.utf8)
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(item as CFDictionary, nil)
+        }
     }
 
     private var activeLocalizationCode: String {
